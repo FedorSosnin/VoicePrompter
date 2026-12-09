@@ -40,7 +40,34 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
   const noSleep = typeof window.NoSleep === 'function' ? new window.NoSleep() : null;
   let noSleepEnabled = false;
 
+  let wakeLock = null;
+  let wantWake = false;
+
+  async function requestWakeLock() {
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+      return true;
+    } catch (_) {
+      wakeLock = null;
+      return false;
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (wantWake && !wakeLock && document.visibilityState === 'visible' && 'wakeLock' in navigator) requestWakeLock();
+  });
+
   function enableNoSleep() {
+    wantWake = true;
+    if ('wakeLock' in navigator) {
+      if (!wakeLock) requestWakeLock().then(ok => { if (!ok) enableNoSleepVideo(); });
+      return;
+    }
+    enableNoSleepVideo();
+  }
+
+  function enableNoSleepVideo() {
     if (!noSleep || noSleepEnabled) return;
     try {
       const result = noSleep.enable();
@@ -54,6 +81,8 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
   }
 
   function disableNoSleep() {
+    wantWake = false;
+    if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
     if (!noSleep || !noSleepEnabled) return;
     try { noSleep.disable(); } catch (_) {}
     noSleepEnabled = false;
@@ -71,8 +100,49 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     manualFrame: null,
     lastFrameTime: 0,
     spokenTrail: [],
-    lastMatchedIndex: 0
+    lastMatchedIndex: 0,
+    restartFailures: 0,
+    manualPos: 0
   };
+
+  // One scroll animation for the whole app (no stacked smooth scrolls).
+  const scroller = { target: null, frame: null, last: 0 };
+
+  function maxScroll() {
+    return Math.max(0, els.stage.scrollHeight - els.stage.clientHeight);
+  }
+
+  function scrollStep(now) {
+    if (scroller.target === null) { scroller.frame = null; return; }
+    const dt = scroller.last ? Math.min(0.1, (now - scroller.last) / 1000) : 1 / 60;
+    scroller.last = now;
+    const rate = Number(els.followStrength.value) * 10;
+    const current = els.stage.scrollTop;
+    const diff = scroller.target - current;
+    if (Math.abs(diff) < 0.5) {
+      els.stage.scrollTop = scroller.target;
+      scroller.target = null;
+      scroller.frame = null;
+      return;
+    }
+    els.stage.scrollTop = current + diff * (1 - Math.exp(-dt * rate));
+    scroller.frame = requestAnimationFrame(scrollStep);
+  }
+
+  function followScrollBy(delta) {
+    const base = scroller.target === null ? els.stage.scrollTop : scroller.target;
+    scroller.target = Math.max(0, Math.min(maxScroll(), base + delta));
+    if (!scroller.frame) {
+      scroller.last = 0;
+      scroller.frame = requestAnimationFrame(scrollStep);
+    }
+  }
+
+  function cancelFollowScroll() {
+    scroller.target = null;
+    if (scroller.frame) cancelAnimationFrame(scroller.frame);
+    scroller.frame = null;
+  }
 
   function normalizeWord(word) {
     return word
@@ -105,29 +175,47 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
       state.normalizedTokens.push(normalizeWord(piece));
     });
 
-    setCurrentIndex(0, false);
+    state.currentIndex = 0;
+    state.lastMatchedIndex = 0;
+    applyClasses(-1, 0);
+  }
+
+  function classFor(i, index) {
+    const before = Math.max(0, index - 8);
+    return 'word ' + (i < before ? 'past' : i === index ? 'current' : 'upcoming');
+  }
+
+  // Only touch the few words whose look actually changes.
+  function applyClasses(oldIndex, newIndex) {
+    const tokens = state.tokens;
+    if (oldIndex < 0) {
+      for (let i = 0; i < tokens.length; i++) tokens[i].className = classFor(i, newIndex);
+      return;
+    }
+    const oldBefore = Math.max(0, oldIndex - 8);
+    const newBefore = Math.max(0, newIndex - 8);
+    const lo = Math.min(oldBefore, newBefore);
+    const hi = Math.max(oldBefore, newBefore);
+    for (let i = lo; i < hi && i < tokens.length; i++) tokens[i].className = classFor(i, newIndex);
+    if (tokens[oldIndex]) tokens[oldIndex].className = classFor(oldIndex, newIndex);
+    if (tokens[newIndex]) tokens[newIndex].className = classFor(newIndex, newIndex);
   }
 
   function setCurrentIndex(index, shouldScroll = true) {
     index = Math.max(0, Math.min(index, state.tokens.length - 1));
+    const oldIndex = state.currentIndex;
     state.currentIndex = index;
     state.lastMatchedIndex = Math.max(state.lastMatchedIndex, index);
-
-    const before = Math.max(0, index - 8);
-    const after = Math.min(state.tokens.length, index + 14);
-
-    state.tokens.forEach((token, i) => {
-      token.className = 'word ' + (i < before ? 'past' : i === index ? 'current' : 'upcoming');
-    });
+    if (oldIndex !== index) applyClasses(oldIndex, index);
 
     if (shouldScroll && state.tokens[index]) {
       const token = state.tokens[index];
       const stageRect = els.stage.getBoundingClientRect();
       const tokenRect = token.getBoundingClientRect();
       const desiredY = stageRect.top + stageRect.height * 0.42;
-      const delta = tokenRect.top - desiredY;
-      const strength = Number(els.followStrength.value);
-      els.stage.scrollBy({ top: delta * strength, behavior: 'smooth' });
+      // Where the word will be once the scroll already under way finishes.
+      const pending = scroller.target === null ? 0 : scroller.target - els.stage.scrollTop;
+      followScrollBy(tokenRect.top - pending - desiredY);
     }
   }
 
@@ -158,16 +246,24 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     const stageRect = els.stage.getBoundingClientRect();
     const topLimit = stageRect.top + 8;
     const bottomLimit = stageRect.bottom - 8;
+    const tokens = state.tokens;
     let first = null;
     let last = null;
 
-    for (let i = 0; i < state.tokens.length; i++) {
-      const rect = state.tokens[i].getBoundingClientRect();
-      if (rect.bottom >= topLimit && rect.top <= bottomLimit) {
-        if (first === null) first = i;
-        last = i;
-      } else if (first !== null && rect.top > bottomLimit) {
-        break;
+    // Words are in reading order, so their tops only go down: binary search.
+    let lo = 0, hi = tokens.length - 1, found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (tokens[mid].getBoundingClientRect().bottom >= topLimit) { found = mid; hi = mid - 1; }
+      else lo = mid + 1;
+    }
+    if (found !== -1 && tokens[found].getBoundingClientRect().top <= bottomLimit) {
+      first = found;
+      lo = found; hi = tokens.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (tokens[mid].getBoundingClientRect().top <= bottomLimit) { last = mid; lo = mid + 1; }
+        else hi = mid - 1;
       }
     }
 
@@ -222,7 +318,9 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
   }
 
   function handleTranscript(text, isFinal) {
-    const words = text.trim().split(/\s+/).filter(Boolean);
+    // iOS Safari resends everything said so far; only the last words matter.
+    if (text.length > 240) text = text.slice(-240).replace(/^\S*\s/, '');
+    const words = text.trim().split(/\s+/).filter(Boolean).slice(-14);
     if (!words.length) return;
 
     if (isFinal) {
@@ -263,10 +361,12 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     };
 
     recognition.onresult = event => {
+      state.restartFailures = 0;
       let interim = '';
       let finalText = '';
       for (let i = event.resultIndex; i < event.results.length; i++) {
-        const transcript = event.results[i][0].transcript;
+        let transcript = event.results[i][0].transcript;
+        if (transcript.length > 240) transcript = transcript.slice(-240);
         if (event.results[i].isFinal) finalText += transcript + ' ';
         else interim += transcript + ' ';
       }
@@ -287,9 +387,12 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     recognition.onend = () => {
       state.listening = false;
       if (state.restartRecognition) {
+        const delay = Math.min(250 * Math.pow(2, state.restartFailures), 4000);
+        state.restartFailures++;
         setTimeout(() => {
+          if (!state.restartRecognition) return;
           try { recognition.start(); } catch (_) {}
-        }, 250);
+        }, delay);
       } else {
         els.listenBtn.textContent = 'Start Listening';
         els.listenBtn.classList.remove('active');
@@ -312,6 +415,7 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
       return;
     }
     state.restartRecognition = true;
+    state.restartFailures = 0;
     state.spokenTrail = [];
     try { state.recognition.start(); }
     catch (_) { /* already starting */ }
@@ -336,14 +440,19 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     const delta = (timestamp - state.lastFrameTime) / 1000;
     state.lastFrameTime = timestamp;
     const speed = Number(els.manualSpeed.value);
-    els.stage.scrollTop += speed * delta;
+    // If the user dragged the text, carry on from where they left it.
+    if (Math.abs(els.stage.scrollTop - state.manualPos) > 2) state.manualPos = els.stage.scrollTop;
+    state.manualPos = Math.min(maxScroll(), state.manualPos + speed * Math.min(delta, 0.25));
+    els.stage.scrollTop = state.manualPos;
     state.manualFrame = requestAnimationFrame(manualLoop);
   }
 
   function startManual() {
     stopListening();
+    cancelFollowScroll();
     state.manualPlaying = true;
     state.lastFrameTime = 0;
+    state.manualPos = els.stage.scrollTop;
     els.manualBtn.textContent = 'Pause Manual';
     els.manualBtn.classList.add('active');
     els.statusText.textContent = 'Manual scrolling';
@@ -364,6 +473,7 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     stopListening();
     state.spokenTrail = [];
     state.lastMatchedIndex = 0;
+    cancelFollowScroll();
     els.stage.scrollTop = 0;
     setCurrentIndex(0, false);
   }
@@ -387,6 +497,7 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     if (!text) return toast('Paste a script first.');
     state.rawScript = text;
     localStorage.setItem('voiceprompter-script', text);
+    cancelFollowScroll();
     renderScript();
     els.stage.scrollTop = 0;
     els.editor.classList.remove('open');
@@ -447,9 +558,10 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     els.statusText.textContent = 'Ready for iOS Safari';
   }
 
-  document.addEventListener('touchmove', event => {
-    if (els.editor.classList.contains('open')) return;
-  }, { passive: true });
+  els.stage.addEventListener('touchstart', cancelFollowScroll, { passive: true });
+  els.stage.addEventListener('wheel', cancelFollowScroll, { passive: true });
+
+  if (location.hash === '#debug') window.__vp = { handleTranscript, state };
 
   renderScript();
 })();
