@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>VoicePrompter speech test</title>
+<style>
+  body { margin: 0; padding: max(12px, env(safe-area-inset-top)) 12px 12px; background: #071a3c; color: #fff; font: 15px -apple-system, system-ui, sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  p { margin: 0 0 10px; color: #aeb8c9; font-size: 13px; }
+  .btns { display: grid; grid-template-columns: 1fr; gap: 8px; margin-bottom: 10px; }
+  button { font: inherit; padding: 12px; border-radius: 10px; border: 1px solid #ffffff33; background: #233766; color: #fff; text-align: left; }
+  button b { display: block; }
+  #stop { background: #df6d6d; text-align: center; font-weight: 700; position: sticky; top: 0; z-index: 2; }
+  #copy { text-align: center; }
+  #stats { background: #000; color: #ff6; font: 12px ui-monospace, Menlo, monospace; padding: 8px; border-radius: 8px; white-space: pre-wrap; margin-bottom: 8px; }
+  #log { background: #000; color: #9f9; font: 11px/1.35 ui-monospace, Menlo, monospace; padding: 8px; border-radius: 8px; white-space: pre-wrap; min-height: 120px; }
+</style>
+</head>
+<body>
+<h1>Speech test</h1>
+<p>Tap a test, read anything aloud for about 10 seconds, then tap STOP. Do A, B and C in turn. If it freezes, force-quit Safari, open this page again, and the last log is shown. Then tap Copy log and paste it to Claude.</p>
+<button id="stop">STOP</button>
+<div class="btns">
+  <button data-test="A"><b>Test A: continuous + live words</b>What VoicePrompter uses</button>
+  <button data-test="B"><b>Test B: continuous, final words only</b></button>
+  <button data-test="C"><b>Test C: one phrase at a time + live words</b>Restarts after each phrase</button>
+  <button data-test="M"><b>Test M: microphone only</b>No speech recognition (checks the mic itself)</button>
+  <button id="copy">Copy log</button>
+</div>
+<div id="stats"></div>
+<div id="log"></div>
+<script>
+(() => {
+  const KEY = 'vp-speechtest-log';
+  const logEl = document.getElementById('log');
+  const statsEl = document.getElementById('stats');
+  let lines = [];
+  let t0 = performance.now();
+  let rec = null, stream = null, running = false, test = '';
+  let results = 0, resultsThisSec = 0, peakPerSec = 0, maxLen = 0, maxGap = 0, freezes = 0, restarts = 0;
+  let dirty = false;
+
+  const prev = localStorage.getItem(KEY);
+  if (prev) lines = ['--- previous run (saved) ---', ...prev.split('\n'), '--- end of previous run ---'];
+  render();
+
+  function now() { return ((performance.now() - t0) / 1000).toFixed(2); }
+  function log(msg) {
+    lines.push(now() + ' ' + msg);
+    if (lines.length > 300) lines.splice(0, lines.length - 300);
+    dirty = true;
+  }
+  function render() {
+    logEl.textContent = lines.slice(-80).reverse().join('\n');
+    statsEl.textContent = navigator.userAgent.replace(/^Mozilla\/5.0 /, '') +
+      `\ntest ${test || '-'}  running ${running}  results ${results}  peak results/s ${peakPerSec}` +
+      `\nlongest transcript ${maxLen} chars  restarts ${restarts}` +
+      `\nworst freeze ${Math.round(maxGap)}ms  freezes>250ms ${freezes}`;
+  }
+  // Saved every half second (timers still run between freezes), so a force-quit keeps it.
+  function save() {
+    try { localStorage.setItem(KEY, [statsEl.textContent, ...lines.filter(l => !l.startsWith('---'))].slice(-200).join('\n')); } catch (_) {}
+  }
+  setInterval(() => {
+    if (dirty) { render(); dirty = false; }
+    if (running) save();
+  }, 500);
+  setInterval(() => {
+    if (resultsThisSec > peakPerSec) peakPerSec = resultsThisSec;
+    if (running && resultsThisSec) log(`${resultsThisSec} results in the last second`);
+    resultsThisSec = 0;
+  }, 1000);
+
+  let last = performance.now();
+  (function frame(t) {
+    const gap = t - last; last = t;
+    if (running && gap > 250 && document.visibilityState === 'visible') { freezes++; if (gap > maxGap) maxGap = gap; log(`FREEZE ${Math.round(gap)}ms`); }
+    requestAnimationFrame(frame);
+  })(last);
+
+  function stop() {
+    if (!running) return;
+    running = false;
+    if (rec) { try { rec.abort(); } catch (_) {} rec = null; }
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    log('STOPPED');
+    render(); save();
+  }
+  document.getElementById('stop').addEventListener('touchstart', stop, { passive: true });
+  document.getElementById('stop').onclick = stop;
+
+  document.getElementById('copy').onclick = () => {
+    const text = statsEl.textContent + '\n' + lines.join('\n');
+    navigator.clipboard.writeText(text).then(() => alert('Log copied'), () => alert('Copy failed: select the log and copy it by hand'));
+  };
+
+  document.querySelectorAll('[data-test]').forEach(b => b.onclick = async () => {
+    stop();
+    test = b.dataset.test;
+    lines = [];
+    t0 = performance.now();
+    results = resultsThisSec = peakPerSec = maxLen = maxGap = freezes = restarts = 0;
+    running = true;
+    log('test ' + test + ' starting');
+
+    if (test === 'M') {
+      try {
+        const s0 = performance.now();
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        log(`mic on (${Math.round(performance.now() - s0)}ms)`);
+      } catch (e) { log('mic error ' + e.name); running = false; }
+      render(); save();
+      return;
+    }
+
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { log('no SpeechRecognition in this browser'); running = false; render(); return; }
+
+    const begin = () => {
+      if (!running) return;
+      const r = new SR();
+      rec = r;
+      r.lang = 'en-US';
+      r.continuous = test !== 'C';
+      r.interimResults = test !== 'B';
+      r.maxAlternatives = 1;
+      ['start', 'audiostart', 'soundstart', 'speechstart', 'speechend', 'soundend', 'audioend', 'nomatch'].forEach(type =>
+        r.addEventListener(type, () => log(type)));
+      r.onerror = e => log('error ' + e.error + (e.message ? ' ' + e.message : ''));
+      r.onresult = e => {
+        results++; resultsThisSec++;
+        const last = e.results[e.results.length - 1];
+        const len = last[0].transcript.length;
+        if (len > maxLen) maxLen = len;
+        // Only log every result for the first 40, then only finals, so the log itself stays light.
+        if (results <= 40 || last.isFinal) log(`result ${e.resultIndex}/${e.results.length} final=${last.isFinal} len=${len} "…${last[0].transcript.slice(-30)}"`);
+      };
+      r.onend = () => {
+        log('end');
+        if (running && rec === r) {
+          restarts++;
+          setTimeout(begin, 400);
+        }
+      };
+      const s0 = performance.now();
+      try { r.start(); } catch (e) { log('start() threw ' + e.name); }
+      log(`start() returned in ${Math.round(performance.now() - s0)}ms`);
+    };
+    begin();
+    render();
+  });
+})();
+</script>
+</body>
+</html>

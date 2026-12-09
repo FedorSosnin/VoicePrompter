@@ -338,7 +338,8 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
       if (nextIndex > state.currentIndex) {
         setCurrentIndex(nextIndex, true);
       }
-      els.statusText.textContent = `Following: “${words.slice(-4).join(' ')}”`;
+      const status = `Following: “${words.slice(-4).join(' ')}”`;
+      if (els.statusText.textContent !== status) els.statusText.textContent = status;
     }
   }
 
@@ -384,6 +385,17 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     return { log, count };
   })();
 
+  const pendingSpeech = { interim: '', final: '', frame: null };
+  function flushSpeech() {
+    pendingSpeech.frame = null;
+    const { interim, final } = pendingSpeech;
+    pendingSpeech.interim = '';
+    pendingSpeech.final = '';
+    if (!state.listening && !state.restartRecognition) return;
+    if (final) handleTranscript(final, true);
+    if (interim) handleTranscript(interim, false);
+  }
+
   function setupRecognition() {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) return null;
@@ -409,9 +421,7 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
       recognition.addEventListener('result', e => {
         diag.count('result');
         const r = e.results[e.results.length - 1];
-        let total = 0;
-        for (let i = 0; i < e.results.length; i++) total += e.results[i][0].transcript.length;
-        diag.log(`result idx=${e.resultIndex}/${e.results.length} final=${r.isFinal} chars=${total} "${r[0].transcript.slice(-40)}"`);
+        diag.log(`result idx=${e.resultIndex}/${e.results.length} final=${r.isFinal} len=${r[0].transcript.length} "${r[0].transcript.slice(-40)}"`);
       });
     }
 
@@ -420,14 +430,17 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
       state.restartFailures = 0;
       let interim = '';
       let finalText = '';
-      for (let i = event.resultIndex; i < event.results.length; i++) {
+      // Only the last few results matter; iOS can keep hundreds in the list.
+      for (let i = Math.max(event.resultIndex, event.results.length - 6); i < event.results.length; i++) {
         let transcript = event.results[i][0].transcript;
         if (transcript.length > 240) transcript = transcript.slice(-240);
         if (event.results[i].isFinal) finalText += transcript + ' ';
         else interim += transcript + ' ';
       }
-      if (interim) handleTranscript(interim, false);
-      if (finalText) handleTranscript(finalText, true);
+      // Do the real work at most once per screen frame, however fast results arrive.
+      if (finalText) pendingSpeech.final = (pendingSpeech.final + finalText).slice(-240);
+      if (interim) pendingSpeech.interim = interim;
+      if (!pendingSpeech.frame) pendingSpeech.frame = requestAnimationFrame(flushSpeech);
       if (diag) { const ms = performance.now() - h0; if (ms > 8) diag.log(`slow handler ${ms.toFixed(0)}ms`); }
     };
 
