@@ -342,6 +342,48 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     }
   }
 
+  // ---- Diagnostics: only when the address ends in #diag ----
+  const diag = (() => {
+    if (!/diag/.test(location.hash)) return null;
+    const t0 = performance.now();
+    const lines = [];
+    const counts = {};
+    const box = document.createElement('div');
+    box.style.cssText = 'position:fixed;z-index:200;left:6px;right:6px;top:env(safe-area-inset-top,0);max-height:46vh;overflow:auto;background:rgba(0,0,0,.86);color:#9f9;font:11px/1.3 ui-monospace,Menlo,monospace;padding:6px 8px;border-radius:8px;white-space:pre-wrap;pointer-events:auto';
+    const head = document.createElement('div');
+    const btn = document.createElement('button');
+    btn.textContent = 'Copy log';
+    btn.style.cssText = 'min-height:0;width:auto;padding:3px 8px;font-size:11px;float:right';
+    btn.onclick = () => { navigator.clipboard && navigator.clipboard.writeText(head.textContent + '\n' + lines.join('\n')).then(() => toast('Log copied')); };
+    const body = document.createElement('div');
+    box.append(btn, head, body);
+    document.body.appendChild(box);
+    const t = () => ((performance.now() - t0) / 1000).toFixed(2);
+    let maxGap = 0, longFrames = 0;
+    function paintHead() {
+      head.textContent = navigator.userAgent.replace(/^Mozilla\/5.0 /, '') + '\n' +
+        Object.entries(counts).map(([k, v]) => k + ':' + v).join('  ') +
+        `\nworst frame ${Math.round(maxGap)}ms, frames>250ms: ${longFrames}, words: ${state.tokens.length}`;
+    }
+    function log(msg) {
+      lines.push(t() + ' ' + msg);
+      if (lines.length > 60) lines.shift();
+      body.textContent = lines.slice().reverse().join('\n');
+      paintHead();
+    }
+    function count(k) { counts[k] = (counts[k] || 0) + 1; }
+    let last = performance.now();
+    (function frame(now) {
+      const gap = now - last; last = now;
+      if (gap > maxGap) maxGap = gap;
+      if (gap > 250 && document.visibilityState === 'visible') { longFrames++; log(`FREEZE ${Math.round(gap)}ms`); }
+      requestAnimationFrame(frame);
+    })(last);
+    setInterval(paintHead, 1000);
+    paintHead();
+    return { log, count };
+  })();
+
   function setupRecognition() {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) return null;
@@ -360,7 +402,21 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
       els.statusText.textContent = 'Listening…';
     };
 
+    if (diag) {
+      ['start', 'end', 'audiostart', 'audioend', 'soundstart', 'soundend', 'speechstart', 'speechend', 'nomatch'].forEach(type =>
+        recognition.addEventListener(type, () => { diag.count(type); diag.log(type); }));
+      recognition.addEventListener('error', e => { diag.count('error'); diag.log('error ' + e.error + (e.message ? ' ' + e.message : '')); });
+      recognition.addEventListener('result', e => {
+        diag.count('result');
+        const r = e.results[e.results.length - 1];
+        let total = 0;
+        for (let i = 0; i < e.results.length; i++) total += e.results[i][0].transcript.length;
+        diag.log(`result idx=${e.resultIndex}/${e.results.length} final=${r.isFinal} chars=${total} "${r[0].transcript.slice(-40)}"`);
+      });
+    }
+
     recognition.onresult = event => {
+      const h0 = performance.now();
       state.restartFailures = 0;
       let interim = '';
       let finalText = '';
@@ -372,6 +428,7 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
       }
       if (interim) handleTranscript(interim, false);
       if (finalText) handleTranscript(finalText, true);
+      if (diag) { const ms = performance.now() - h0; if (ms > 8) diag.log(`slow handler ${ms.toFixed(0)}ms`); }
     };
 
     recognition.onerror = event => {
@@ -389,9 +446,12 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
       if (state.restartRecognition) {
         const delay = Math.min(250 * Math.pow(2, state.restartFailures), 4000);
         state.restartFailures++;
+        if (diag) diag.log(`restart in ${delay}ms`);
         setTimeout(() => {
           if (!state.restartRecognition) return;
-          try { recognition.start(); } catch (_) {}
+          const s0 = performance.now();
+          try { recognition.start(); } catch (err) { if (diag) diag.log('start() threw ' + err.name); }
+          if (diag) diag.log(`start() took ${(performance.now() - s0).toFixed(0)}ms`);
         }, delay);
       } else {
         els.listenBtn.textContent = 'Start Listening';
