@@ -408,6 +408,9 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
 
     recognition.onstart = () => {
       state.listening = true;
+      state.sessionStart = performance.now();
+      state.sessionHeard = false;
+      state.sessionError = '';
       els.listenBtn.textContent = 'Stop Listening';
       els.listenBtn.classList.add('active');
       els.statusDot.classList.add('listening');
@@ -428,6 +431,7 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     recognition.onresult = event => {
       const h0 = performance.now();
       state.restartFailures = 0;
+      state.sessionHeard = true;
       let interim = '';
       let finalText = '';
       // Only the last few results matter; iOS can keep hundreds in the list.
@@ -445,6 +449,7 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     };
 
     recognition.onerror = event => {
+      state.sessionError = event.error + ' ' + (event.message || '');
       if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
         state.restartRecognition = false;
         stopListening();
@@ -456,6 +461,20 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
 
     recognition.onend = () => {
       state.listening = false;
+      // iOS's speech service can fail the moment it starts (Siri/Dictation error),
+      // and every retry then hangs Safari for 20-40 s. Never retry that: stop and say why.
+      const failedInstantly = state.restartRecognition && !state.sessionHeard && state.sessionError &&
+        !/^no-speech/.test(state.sessionError) && performance.now() - (state.sessionStart || 0) < 3000;
+      if (failedInstantly) {
+        if (diag) diag.log('instant failure, not restarting: ' + state.sessionError);
+        const code = (state.sessionError.match(/error (\d+)/) || [])[1];
+        stopListening();
+        els.statusText.textContent = 'Speech recognition failed' + (code ? ` (iOS error ${code})` : '');
+        toast(isIOS
+          ? 'iPhone speech recognition is not working (Siri/Dictation). Try Settings > General > Keyboard > Dictation off and on, or use Manual Play.'
+          : 'Speech recognition stopped working. Use Manual Play or try again.', 9000);
+        return;
+      }
       if (state.restartRecognition) {
         const delay = Math.min(250 * Math.pow(2, state.restartFailures), 4000);
         state.restartFailures++;
@@ -551,11 +570,11 @@ Use the manual play mode as a backup, adjust the font size for your camera dista
     setCurrentIndex(0, false);
   }
 
-  function toast(message) {
+  function toast(message, ms = 2400) {
     els.toast.textContent = message;
     els.toast.classList.add('show');
     clearTimeout(toast.timer);
-    toast.timer = setTimeout(() => els.toast.classList.remove('show'), 2400);
+    toast.timer = setTimeout(() => els.toast.classList.remove('show'), ms);
   }
 
   els.editBtn.onclick = () => {
